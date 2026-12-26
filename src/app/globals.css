@@ -53,3 +53,9 @@ body {
 @media (prefers-reduced-motion: reduce) {
   .alert-pulse, .alert-flash { animation: none; }
 }
+
+/* Suggestion de pause (niveau 2) : apparition douce, sans clignotement. */
+@keyframes tip-in {
+  from { opacity: 0; transform: translateY(12px); }
+}
+.tip-in { animation: tip-in 0.4s ease-out; }

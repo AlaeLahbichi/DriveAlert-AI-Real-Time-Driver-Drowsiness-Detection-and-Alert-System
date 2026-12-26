@@ -455,6 +455,7 @@ export default function DrowsinessApp({ variant = "v1" }: { variant?: Variant })
 
   const level: Level = snapshot?.level ?? 0;
   const color = LEVEL_COLORS[level];
+  const breakTip = useBreakTip(running, level);
   const baseline = snapshot?.baseline ?? null;
   const showModelCurves = isV2 && curves === "model";
 
@@ -495,6 +496,11 @@ export default function DrowsinessApp({ variant = "v1" }: { variant?: Variant })
             <RestAreas position={iot.position} rest={rest} onShare={iot.sharePosition} />
           </div>
         </div>
+      )}
+      {breakTip.visible && (
+        <BreakTip onLater={breakTip.later}>
+          <RestAreas soft position={iot.position} rest={rest} onShare={iot.sharePosition} />
+        </BreakTip>
       )}
 
       {/* ---- En-tête de page : titre, état, actions ---- */}
@@ -988,19 +994,69 @@ function FatigueGauge({ score }: { score: number | null }) {
   );
 }
 
-/** Aires de repos proches, affichées dans le bandeau du niveau 3. */
+const TIP_KEEP_MS = 15_000; // la suggestion reste lisible après la fin du niveau 2
+const TIP_SNOOZE_MS = 5 * 60_000; // « Plus tard » : plus de suggestion pendant 5 min
+
+/** Suggestion de pause au niveau 2 : reste affichée un moment, cède la place au niveau 3. */
+function useBreakTip(running: boolean, level: Level) {
+  const [open, setOpen] = useState(false);
+  const snoozeUntil = useRef(0);
+  useEffect(() => {
+    if (running && level === 2) {
+      const id = setTimeout(() => setOpen(Date.now() >= snoozeUntil.current), 0);
+      return () => clearTimeout(id);
+    }
+    if (!running) snoozeUntil.current = 0;
+    const id = setTimeout(() => setOpen(false), running ? TIP_KEEP_MS : 0);
+    return () => clearTimeout(id);
+  }, [running, level]);
+  const later = () => {
+    snoozeUntil.current = Date.now() + TIP_SNOOZE_MS;
+    setOpen(false);
+  };
+  return { visible: open && running && level < 3, later };
+}
+
+/** Carte discrète en bas de l'écran : une recommandation, pas une obligation. */
+function BreakTip({ onLater, children }: { onLater: () => void; children: React.ReactNode }) {
+  return (
+    <aside
+      role="status"
+      className="tip-in fixed inset-x-6 bottom-6 z-30 rounded-2xl border border-brand/40 bg-surface/95 p-4 shadow-2xl backdrop-blur sm:left-auto sm:w-96"
+    >
+      <div className="flex items-start gap-3">
+        <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-brand/15 text-xl">☕</span>
+        <div className="min-w-0 flex-1">
+          <p className="text-xs font-semibold text-brand-hi">Recommandation</p>
+          <p className="font-semibold text-ink">Et si vous faisiez une pause ?</p>
+          <p className="mt-0.5 text-sm text-soft">Quelques signes de fatigue. 15 à 20 min suffisent pour repartir en forme.</p>
+        </div>
+      </div>
+      {children}
+      <button onClick={onLater} className="mt-3 w-full rounded-lg py-1.5 text-sm text-muted hover:bg-raised hover:text-ink">
+        Plus tard
+      </button>
+    </aside>
+  );
+}
+
+/** Aires de repos proches : bandeau rouge du niveau 3, ou suggestion du niveau 2 (`soft`). */
 function RestAreas({
   position,
   rest,
   onShare,
+  soft = false,
 }: {
   position: { lat: number; lon: number } | null;
   rest: RestState;
   onShare: () => void;
+  soft?: boolean;
 }) {
   return (
-    <div className="mt-3 rounded-xl bg-black/25 p-3 text-left">
-      <p className="mb-1.5 text-xs font-bold uppercase tracking-wide text-white/85">Où s’arrêter ?</p>
+    <div className={soft ? "mt-3 text-left" : "mt-3 rounded-xl bg-black/25 p-3 text-left"}>
+      <p className={soft ? "mb-1.5 text-xs text-muted" : "mb-1.5 text-xs font-bold uppercase tracking-wide text-white/85"}>
+        {soft ? "Près de vous, si vous le souhaitez" : "Où s’arrêter ?"}
+      </p>
       {!position ? (
         <button onClick={onShare} className="text-sm font-semibold underline">
           Partager ma position pour trouver une aire de repos
@@ -1013,7 +1069,9 @@ function RestAreas({
                 href={directionsUrl(a.lat, a.lon)}
                 target="_blank"
                 rel="noreferrer"
-                className="flex items-center justify-between gap-4 rounded-lg bg-white/10 px-3 py-1.5 text-sm hover:bg-white/20"
+                className={`flex items-center justify-between gap-4 rounded-lg px-3 py-1.5 text-sm ${
+                  soft ? "border border-line bg-raised hover:border-brand-hi" : "bg-white/10 hover:bg-white/20"
+                }`}
               >
                 <span className="min-w-0 truncate">
                   <b>{a.name}</b> <span className="text-white/70">· {REST_KIND_LABEL[a.kind]}</span>
