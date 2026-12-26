@@ -45,6 +45,7 @@ Le projet compare **deux versions** de la détection :
 - **Calibration automatique** pendant 5 s au démarrage : les seuils s'adaptent au visage de chaque conducteur.
 - **4 niveaux d'alerte** : Normal, Vigilance, Alerte, Danger.
   - Niveaux 2 et 3 : cadre clignotant plein écran et bips.
+  - Niveau 2 : recommandation de pause discrète (« Et si vous faisiez une pause ? ») avec des lieux proches ; « Plus tard » la masque 5 min.
   - Niveau 3 : bandeau « RÉVEILLEZ-VOUS ! » et message vocal.
 - **Indicateurs affichés** :
   - EAR, MAR et PERCLOS (part du temps passé les yeux fermés sur 60 s) ;
@@ -69,7 +70,7 @@ flowchart LR
     V2 --> ENG
     POSE --> ENG
     ENG --> UI[Interface :<br/>visuel + son + voix]
-    ENG <-->|MQTT · HiveMQ| ESP[Boîtier ESP32<br/>Wokwi]
+    ENG <-->|MQTT local, HiveMQ en secours| ESP[Boîtier ESP32<br/>Wokwi]
     ESP --> ACT[LED, buzzer, LCD,<br/>vibration, relais]
     ESP -->|SOS| WA[WhatsApp<br/>Green-API]
 ```
@@ -285,14 +286,15 @@ Le modèle converti en TensorFlow.js donne **exactement les mêmes scores** que 
 
 ## Boîtier IoT (ESP32 · MQTT)
 
-La plateforme envoie le niveau d'alerte à un **ESP32** simulé dans **Wokwi** (extension VS Code), via le broker MQTT public `broker.hivemq.com`. Le boîtier réagit et renvoie la réponse du conducteur, son journal et son état.
+La plateforme envoie le niveau d'alerte à un **ESP32** simulé dans **Wokwi** (extension VS Code), via un broker MQTT **local** (Mosquitto, `iot/mosquitto.conf`), avec le broker public `broker.hivemq.com` en secours. Un pont relie les deux : la liaison marche même si un côté est resté sur HiveMQ (plateforme ouverte sur un téléphone). Le boîtier réagit et renvoie la réponse du conducteur, son journal et son état.
 
 ### Topics MQTT
 
 | Topic (`drivealert/pfa-alae-01/…`) | Sens | Contenu |
 |---|---|---|
 | `alerte` | plateforme → ESP32 | `{"niveau":3,"cause":"Yeux fermés 2.1 s","version":"v2","lat":…,"lon":…}` à chaque changement |
-| `heartbeat` | plateforme → ESP32 | même format, toutes les secondes |
+| `signes` | plateforme → ESP32 | `{"yeux":1,"bouche":0}` dès que les yeux ou la bouche changent d'état (-1 = caméra arrêtée) |
+| `heartbeat` | plateforme → ESP32 | même format que `alerte`, toutes les secondes ; sans niveau si la caméra est arrêtée |
 | `ack` | ESP32 → plateforme | le conducteur a appuyé sur le bouton (alerte ou pause) |
 | `journal` | ESP32 → plateforme | chaque événement du boîtier |
 | `etat` | ESP32 → plateforme | `{"enLigne":true}` (retenu) ; `false` publié par le broker si l'ESP32 disparaît (LWT) |
@@ -308,11 +310,12 @@ La plateforme envoie le niveau d'alerte à un **ESP32** simulé dans **Wokwi** (
 
 - **Calibration automatique** : au démarrage, elle attend que le visage soit visible puis mesure 5 s de valeurs normales (bouton « Recalibrer » si besoin).
 - **Score de fatigue 0-100** : fermeture des yeux en cours (30 pts), PERCLOS (30), bâillements récents (15), hochements et tête basse (15), clignements trop fréquents (10) ; le niveau d'alerte impose un minimum. Il monte vite et redescend lentement. Affiché en jauge, enregistré toutes les 2 s et tracé dans le tableau de bord.
-- **Aires de repos au niveau 3** : les 3 aires de repos, aires de services ou stations les plus proches (OpenStreetMap / Overpass, 3 serveurs interrogés en parallèle), avec itinéraire Google Maps. Recherche lancée dès le démarrage pour être prête au moment de l'alerte ; seule la position partagée est envoyée.
+- **Lieux de pause (niveaux 2 et 3)** : 4 propositions avec itinéraire Google Maps (OpenStreetMap / Overpass, 3 serveurs interrogés en parallèle). Sur autoroute : aires de repos, aires de services et stations. Ailleurs : café, restaurant, parc, parking et station, en variant les types. Recherche lancée dès le démarrage ; seule la position partagée est envoyée.
 - **Rapport PDF de trajet** : bouton après l'arrêt de la caméra et dans le tableau de bord. 4 pages A4 vectorielles : verdict de risque, 8 KPI, répartition par niveau, fiche du trajet, courbe de fatigue + bande des niveaux, signes de fatigue expliqués, moments à risque, boîtier et réactions, recommandations, glossaire.
 - **Niveau 3 maintenu** : le danger reste actif (boîtier et plateforme) jusqu'à l'appui sur le bouton.
 - **Bouton « J'ai vu »** : au niveau 3, arrête l'alerte sur le boîtier **et** sur la plateforme (la plateforme a aussi son bouton « arrêter l'alerte ») ; aux niveaux 1-2, coupe le son et la vibration.
-- **Faible latence** : accusés de réception envoyés avant tout le reste, sans délai TCP (Nagle désactivé), heartbeat chaque seconde pour resynchroniser vite.
+- **Faible latence** : accusés de réception envoyés avant tout le reste, sans délai TCP (Nagle désactivé), heartbeat chaque seconde pour resynchroniser vite. Aller-retour mesuré avec le broker local : 41 ms (médiane), contre 230 à 340 ms par HiveMQ.
+- **Visage en direct** : l'écran du boîtier affiche « Yeux fermes 1.2s » ou « Baillement... » dès que la caméra le voit.
 - **SOS** : niveau 3 sans réponse pendant 5 s → message WhatsApp (Green-API) avec la cause, l'heure et la position (celle du navigateur si elle est partagée), puis rappel toutes les 2 min et message de fin.
 - **Rappel de pause** : après un temps de conduite (20 s en test, 2 h en réel), alerte orange de 10 s : bouton = pause acceptée, sinon annulée.
 - **Sécurité** : auto-test au démarrage, LED « Connexion », « Plateforme déconnectée » sans heartbeat depuis 5 s, reconnexion automatique.
@@ -322,6 +325,8 @@ La plateforme envoie le niveau d'alerte à un **ESP32** simulé dans **Wokwi** (
 
 ```bash
 uv tool install platformio                       # une seule fois
+brew install mosquitto                           # une seule fois (broker local, facultatif)
+mosquitto -c iot/mosquitto.conf &                # broker local
 cp iot/include/secrets.example.h iot/include/secrets.h   # puis le remplir (Green-API)
 cd iot && pio run                                 # compile le firmware
 ```
@@ -385,7 +390,7 @@ Dans VS Code : ouvrir `iot/diagram.json`, puis **« Wokwi: Start Simulator »**.
 | Vision (V1) | Google MediaPipe Face Landmarker (`@mediapipe/tasks-vision`) |
 | Modèle V2 | TensorFlow / Keras 2.19, MobileNetV2 (ImageNet), TensorFlow.js 4 |
 | Alertes | Web Audio API, Speech Synthesis (voix en français), Vibration API |
-| IoT | ESP32 (Arduino, PlatformIO), Wokwi, MQTT (HiveMQ, mqtt.js, PubSubClient), Green-API (WhatsApp) |
+| IoT | ESP32 (Arduino, PlatformIO), Wokwi, MQTT (Mosquitto, HiveMQ, mqtt.js, PubSubClient), Green-API (WhatsApp) |
 
 ## Limites et suite du projet
 

@@ -27,7 +27,7 @@ import { useIot, type Iot } from "@/lib/iot";
 import IotPanel from "./IotPanel";
 import { C, LEVEL_COLORS } from "@/lib/theme";
 import { getLogs, saveSession, type SessionLog } from "@/lib/logStore";
-import { directionsUrl, REST_KIND_LABEL, searchUrl, useRestAreas, type RestState } from "@/lib/restAreas";
+import { directionsUrl, REST_KIND_ICON, REST_KIND_LABEL, searchUrl, useRestAreas, type RestState } from "@/lib/restAreas";
 import { downloadSessionReport } from "@/lib/report";
 import { openCamera } from "@/lib/camera";
 
@@ -172,6 +172,7 @@ export default function DrowsinessApp({ variant = "v1" }: { variant?: Variant })
   const iot = useIot(variant, onAlertAck);
   const iotRef = useRef<Iot | null>(null);
   const sentLevelRef = useRef<Level>(0);
+  const sentSignsRef = useRef(""); // dernier état yeux|bouche envoyé au boîtier
   useEffect(() => {
     iotRef.current = iot;
   }, [iot]);
@@ -316,6 +317,12 @@ export default function DrowsinessApp({ variant = "v1" }: { variant?: Variant })
       const { snapshot: snap, events: evs } = engine.update(now / 1000, face);
       // Réaction immédiate : son et boîtier d'abord, affichage ensuite.
       alarmRef.current.setLevel(snap.level);
+      const signs = `${snap.eyesClosed}|${snap.yawning}`;
+      const signsChanged = signs !== sentSignsRef.current;
+      if (signsChanged) {
+        sentSignsRef.current = signs;
+        iotRef.current?.publishSigns({ yeux: snap.eyesClosed ? 1 : 0, bouche: snap.yawning ? 1 : 0 });
+      }
       const levelChanged = snap.level !== sentLevelRef.current;
       if (levelChanged) {
         sentLevelRef.current = snap.level;
@@ -364,7 +371,7 @@ export default function DrowsinessApp({ variant = "v1" }: { variant?: Variant })
         fpsSince = now;
       }
       if (evs.length) setEvents((prev) => [...evs.reverse(), ...prev].slice(0, 80));
-      if (now - lastUi > 100 || evs.length) {
+      if (now - lastUi > 100 || evs.length || levelChanged || signsChanged) {
         lastUi = now;
         setSnapshot(snap);
         if (v2Ref.current && pts) drawLastCrops(cropRefs.current);
@@ -414,6 +421,8 @@ export default function DrowsinessApp({ variant = "v1" }: { variant?: Variant })
     streamRef.current?.getTracks().forEach((t) => t.stop());
     streamRef.current = null;
     alarmRef.current.setLevel(0);
+    sentSignsRef.current = "";
+    iotRef.current?.publishSigns(null); // d'abord : le niveau 0 est ensuite répété par le heartbeat
     if (sentLevelRef.current !== 0) {
       sentLevelRef.current = 0;
       iotRef.current?.publishLevel(0, "Détection arrêtée");
@@ -1040,7 +1049,7 @@ function BreakTip({ onLater, children }: { onLater: () => void; children: React.
   );
 }
 
-/** Aires de repos proches : bandeau rouge du niveau 3, ou suggestion du niveau 2 (`soft`). */
+/** Lieux de pause proches : bandeau rouge du niveau 3, ou suggestion du niveau 2 (`soft`). */
 function RestAreas({
   position,
   rest,
@@ -1059,7 +1068,7 @@ function RestAreas({
       </p>
       {!position ? (
         <button onClick={onShare} className="text-sm font-semibold underline">
-          Partager ma position pour trouver une aire de repos
+          Partager ma position pour trouver où faire une pause
         </button>
       ) : rest.status === "ok" && rest.areas.length > 0 ? (
         <ul className="flex flex-col gap-1">
@@ -1074,7 +1083,10 @@ function RestAreas({
                 }`}
               >
                 <span className="min-w-0 truncate">
-                  <b>{a.name}</b> <span className="text-white/70">· {REST_KIND_LABEL[a.kind]}</span>
+                  <span aria-hidden>{REST_KIND_ICON[a.kind]}</span> <b>{a.name}</b>
+                  {a.name !== REST_KIND_LABEL[a.kind] && (
+                    <span className="text-white/70"> · {REST_KIND_LABEL[a.kind]}</span>
+                  )}
                 </span>
                 <span className="shrink-0 font-mono font-bold">
                   {a.distanceKm < 1 ? `${Math.round(a.distanceKm * 1000)} m` : `${a.distanceKm.toFixed(1)} km`} ↗
@@ -1085,7 +1097,7 @@ function RestAreas({
         </ul>
       ) : rest.status === "loading" || rest.status === "idle" ? (
         <p className="text-sm text-white/80">
-          Recherche des aires de repos proches…{" "}
+          Recherche des lieux de pause proches…{" "}
           <a href={searchUrl(position.lat, position.lon)} target="_blank" rel="noreferrer" className="font-semibold underline">
             ouvrir la carte ↗
           </a>
@@ -1097,7 +1109,7 @@ function RestAreas({
           rel="noreferrer"
           className="text-sm font-semibold underline"
         >
-          {rest.status === "ok" ? "Aucune aire trouvée à proximité : ouvrir la carte ↗" : "Recherche indisponible : ouvrir la carte ↗"}
+          {rest.status === "ok" ? "Aucun lieu trouvé à proximité : ouvrir la carte ↗" : "Recherche indisponible : ouvrir la carte ↗"}
         </a>
       )}
     </div>

@@ -32,7 +32,7 @@ const time = (at: number) => new Date(at).toLocaleTimeString("fr-FR");
 
 /** Onglet « Boîtier IoT » : liaison MQTT, état de l'ESP32, réponse du conducteur et journal du boîtier. */
 function IotPanel({ iot }: { iot: Iot }) {
-  const { broker, brokerError, sent, position, positionError, box, lastAck, log, latency, ping, sharePosition } = iot;
+  const { broker, brokerLocal, brokerError, sent, position, positionError, box, lastAck, log, latency, ping, sharePosition } = iot;
   const lastSos = log.find((e) => e.evenement === "SOS_ENVOYE" || e.evenement === "SOS_FIN");
 
   return (
@@ -48,6 +48,7 @@ function IotPanel({ iot }: { iot: Iot }) {
         <Row label="Broker MQTT">
           <Dot color={BROKER_COLOR[broker]} />
           {BROKER_LABEL[broker]}
+          {broker === "connecte" && <span className="text-xs text-muted">{brokerLocal ? "· local" : "· HiveMQ"}</span>}
         </Row>
         <Row label="Boîtier ESP32">
           {box === null ? (

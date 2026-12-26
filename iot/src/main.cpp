@@ -71,10 +71,15 @@ constexpr unsigned long DELAI_CONNEXION_MS = 5000;         // plus de signe de v
 constexpr unsigned long DELAI_ACK_MS = 3000;               // après un appui : ignore les niveaux 3 encore en route
 const char* FICHIER_JOURNAL = "/journal.csv";
 
-// MQTT : broker public gratuit. Le préfixe contient un identifiant unique du boîtier
+// MQTT : broker local (iot/mosquitto.conf, lancé par start.sh) d'abord, broker public en secours.
+// Dans Wokwi, « host.wokwi.internal » est l'ordinateur qui fait tourner la simulation. Le préfixe contient un identifiant unique du boîtier
 // pour ne pas se mélanger avec les autres utilisateurs du broker.
-const char* MQTT_HOTE = "broker.hivemq.com";
-constexpr uint16_t MQTT_PORT = 1883;
+struct Broker {
+  const char* hote;
+  uint16_t port;
+};
+const Broker BROKERS[] = {{"host.wokwi.internal", 18831}, {"broker.hivemq.com", 1883}};
+constexpr int NB_BROKERS = sizeof(BROKERS) / sizeof(BROKERS[0]);
 const char* PREFIXE = "drivealert/pfa-alae-01/";
 constexpr unsigned long DELAI_RECONNEXION_MQTT_MS = 3000;
 
@@ -94,6 +99,10 @@ unsigned long debutConduite = 0;  // départ du compteur de conduite (remis à z
 unsigned long debutPause = 0;
 String messageTemporaire;  // confirmation affichée 2 s (« Bonne pause ! », « Pause annulee »)
 unsigned long finMessage = 0;
+
+// Signes du visage reçus en direct (1 = yeux fermés / bâillement, 0 = non, -1 = caméra arrêtée)
+int yeuxFermes = -1, baillement = -1;
+unsigned long debutYeuxFermes = 0;
 
 bool jamaisConnecte = true;
 bool connecte = false;
@@ -216,15 +225,33 @@ void effacerJournal() {
 // =====================================================================
 String ligne1Affichee, ligne2Affichee;
 
+/** Réécrit seulement les caractères qui changent : l'I2C est lent, un effacement complet bloquerait la boucle. */
+void ecrireLigne(int y, const String& texte, String& affichee) {
+  String l = texte.substring(0, 16);
+  while (l.length() < 16) l += ' ';
+  int curseur = -1;
+  for (int x = 0; x < 16; x++) {
+    if (x < (int)affichee.length() && affichee[x] == l[x]) continue;
+    if (curseur != x) lcd.setCursor(x, y);
+    lcd.write((uint8_t)l[x]);
+    curseur = x + 1;
+  }
+  affichee = l;
+}
+
 void afficher(const String& l1, const String& l2) {
-  if (l1 == ligne1Affichee && l2 == ligne2Affichee) return;
-  ligne1Affichee = l1;
-  ligne2Affichee = l2;
-  lcd.clear();
-  lcd.setCursor(0, 0);
-  lcd.print(l1.substring(0, 16));
-  lcd.setCursor(0, 1);
-  lcd.print(l2.substring(0, 16));
+  ecrireLigne(0, l1, ligne1Affichee);
+  ecrireLigne(1, l2, ligne2Affichee);
+}
+
+/** État du visage en direct. La durée est comptée ici : elle avance sans attendre le réseau. */
+String signeEnDirect() {
+  if (yeuxFermes == 1) {
+    unsigned long d = (millis() - debutYeuxFermes) / 200 * 200;  // pas de 0,2 s
+    return "Yeux fermes " + String(d / 1000) + "." + String(d / 100 % 10) + "s";
+  }
+  if (baillement == 1) return "Baillement...";
+  return "";
 }
 
 /** L'écran LCD ne connaît pas les accents : « Yeux fermés » -> « Yeux fermes ». */
@@ -257,6 +284,11 @@ void majEcran() {
   static const char* defauts[] = {"DriveAlert AI", "Pensez a 1 pause", "Reveillez-vous", "Arretez-vous"};
   String l2 = acquitte ? String("Alerte vue : OK")
                        : (niveau > 0 && cause.length() ? sansAccents(cause) : String(defauts[niveau]));
+  if (niveau < 3 && !acquitte) {
+    String signe = signeEnDirect();
+    if (signe.length()) l2 = signe;
+    else if (niveau == 0 && yeuxFermes == 0) l2 = "Yeux ouverts";
+  }
   if (niveau == 3 && !acquitte) {  // décompte avant l'envoi du SOS
     unsigned long ecoule = millis() - debutNiveau;
     l2 = sosConfirme ? String(sosSimule() ? "SOS ENVOYE (sim)" : "SOS ENVOYE")
@@ -288,13 +320,23 @@ void appliquerNiveau(int n, const String& c) {
   }
 }
 
+/** Yeux et bouche en direct : {"yeux":0|1,"bouche":0|1} (-1 = caméra arrêtée). Simple affichage. */
+void traiterSignes(JsonDocument& doc) {
+  if (!doc["yeux"].is<int>()) return;
+  int yeux = doc["yeux"].as<int>();
+  if (yeux == 1 && yeuxFermes != 1) debutYeuxFermes = millis();
+  yeuxFermes = yeux;
+  baillement = doc["bouche"] | -1;
+}
+
 /** Message de la plateforme : {"niveau":N,"cause":"...","lat":..,"lon":..} (alerte ou heartbeat). */
 void traiterMessage(JsonDocument& doc) {
   if (doc["lat"].is<float>() && doc["lon"].is<float>()) {
     positionLat = String(doc["lat"].as<float>(), 5);
     positionLon = String(doc["lon"].as<float>(), 5);
   }
-  if (!doc["niveau"].is<int>()) return;
+  traiterSignes(doc);
+  if (!doc["niveau"].is<int>()) return;  // message « signes » : rien de plus
   // Message parti avant que la plateforme ait reçu notre appui : il ne doit pas relancer l'alerte arrêtée.
   bool perime = doc["ackSeq"].is<unsigned long>() && doc["ackSeq"].as<unsigned long>() < ackSeq &&
                 millis() - dernierAck < DELAI_ACK_MS;
@@ -475,7 +517,9 @@ void recevoirMqtt(char* nomTopic, byte* contenu, unsigned int taille) {
 void majMqtt() {
   static unsigned long dernierEssai = 0;
   if (mqtt.connected()) {
-    mqtt.loop();
+    // Plusieurs messages en attente : on les traite tout de suite, sans repasser par l'écran.
+    for (int i = 0; i < 5 && mqtt.loop() && clientReseau.available(); i++) {
+    }
     return;
   }
   if (mqttConnecte) {
@@ -488,13 +532,17 @@ void majMqtt() {
   String id = "drivealert-esp32-" + String((uint32_t)ESP.getEfuseMac(), HEX);
   String topicEtat = topic("etat");
   // « Testament » (LWT) : si le boîtier disparaît, le broker publie lui-même enLigne:false.
-  if (!mqtt.connect(id.c_str(), nullptr, nullptr, topicEtat.c_str(), 1, true, "{\"enLigne\":false}")) {
-    Serial.printf("MQTT : connexion impossible (code %d), nouvel essai dans 3 s\n", mqtt.state());
-    return;
+  const Broker* broker = nullptr;
+  for (int i = 0; i < NB_BROKERS && !broker; i++) {
+    mqtt.setServer(BROKERS[i].hote, BROKERS[i].port);
+    if (mqtt.connect(id.c_str(), nullptr, nullptr, topicEtat.c_str(), 1, true, "{\"enLigne\":false}")) broker = &BROKERS[i];
+    else Serial.printf("MQTT : %s injoignable (code %d)\n", BROKERS[i].hote, mqtt.state());
   }
+  if (!broker) return;  // nouvel essai dans 3 s
   mqttConnecte = true;
   clientReseau.setNoDelay(true);  // pas d'algorithme de Nagle : chaque petit message part tout de suite
   mqtt.subscribe(topic("alerte").c_str());
+  mqtt.subscribe(topic("signes").c_str());
   mqtt.subscribe(topic("heartbeat").c_str());
 
   JsonDocument etat;
@@ -502,7 +550,7 @@ void majMqtt() {
   etat["ip"] = WiFi.localIP().toString();
   etat["sos"] = sosSimule() ? "simulation" : "whatsapp";
   publier("etat", etat, true);
-  journaliser("MQTT_OK", niveau, MQTT_HOTE);
+  journaliser("MQTT_OK", niveau, broker->hote);
 }
 
 // =====================================================================
@@ -756,7 +804,6 @@ void setup() {
   Serial.println(sdOk ? "Carte SD : OK (journal dans /journal.csv)" : "Carte SD absente : journal en memoire");
 
   journaliser("DEMARRAGE", 0, "boitier allume");
-  mqtt.setServer(MQTT_HOTE, MQTT_PORT);
   mqtt.setCallback(recevoirMqtt);
   mqtt.setBufferSize(1024);
   mqtt.setSocketTimeout(3);  // une reconnexion ratée ne bloque pas plus de 3 s (15 s par défaut)
